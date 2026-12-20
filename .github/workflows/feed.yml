@@ -1,0 +1,96 @@
+name: Publish world data
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '2-59/5 * * * *'
+permissions: {}
+concurrency:
+  group: world-feed
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      update: ${{ steps.feed.outputs.update }}
+    steps:
+      - id: feed
+        name: Prepare the current data without committing it
+        env:
+          WORLD_READ_KEY: ${{ secrets.WORLD_READ_KEY }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p site
+          curl --fail --silent --show-error --max-time 30 --retry 2 -X POST \
+            -H "Authorization: Bearer $WORLD_READ_KEY" \
+            'https://mrvr-vip-link.vrmr.workers.dev/private/world' -o site/access.txt
+          python3 - <<'PY'
+          import pathlib, re, time, urllib.request, os
+          def parse(data):
+              lines = data.decode('ascii').splitlines()
+              assert data.endswith(b'\n') and 3 <= len(lines) <= 103 and lines[0]=='MRVR1'
+              assert re.fullmatch('[0-9]{10}', lines[1]) and re.fullmatch('[0-9a-f]{16}', lines[2])
+              at = int(lines[1])
+              items = {}
+              for line in lines[3:]:
+                  assert re.fullmatch('[0-9a-f]{64} [0-9]{10}', line)
+                  digest,end = line.split()
+                  assert at < int(end) <= at + 21600
+                  items[digest]=int(end)
+              return at,lines[2],items
+          at,salt,items=parse(pathlib.Path('site/access.txt').read_bytes())
+          assert abs(time.time()-at)<300
+          change=True
+          try:
+              url='https://mr-vr-jp.github.io/mrvr-world-data/access.txt?check='+str(at)
+              with urllib.request.urlopen(url,timeout=15) as response:
+                  old,old_salt,old_items=parse(response.read(9000))
+              change = set(old_items)!=set(items) or (bool(items) and (
+                  old_salt!=salt or at-old>=7200 or any(old_items.get(k,0)>v or (old_items.get(k,0)-at<7200 and v>old_items.get(k,0)) for k,v in items.items())))
+          except Exception:
+              pass
+          if change:
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f: print('update=yes', file=f)
+          PY
+          chmod 755 site
+          chmod 644 site/access.txt
+      - name: Upload current data
+        if: steps.feed.outputs.update == 'yes'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+          retention-days: 1
+
+  deploy:
+    needs: prepare
+    if: needs.prepare.outputs.update == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: github-pages
+    permissions:
+      pages: write
+      id-token: write
+      actions: read
+    steps:
+      - name: Deploy to GitHub Pages
+        uses: actions/deploy-pages@v4
+
+  cleanup:
+    needs: [prepare, deploy]
+    if: always() && needs.prepare.outputs.update == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Remove the deployment artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          endpoint="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$endpoint/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name=="github-pages") | .id' | while read -r id; do
+            gh api --method DELETE "$endpoint/artifacts/$id"
+          done
