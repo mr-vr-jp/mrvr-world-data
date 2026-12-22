@@ -23,11 +23,18 @@ jobs:
           set -eu
           umask 077
           mkdir -p site
+          bundle="$(mktemp)"
+          trap 'rm -f "$bundle"' EXIT
           curl --fail --silent --show-error --max-time 30 --retry 2 -X POST \
             -H "Authorization: Bearer $WORLD_READ_KEY" \
-            'https://mrvr-vip-link.vrmr.workers.dev/private/world' -o site/access.txt
-          python3 - <<'PY'
-          import pathlib, re, time, urllib.request, os
+            -H 'X-MrVR-Publication: v3' \
+            'https://mrvr-vip-link.vrmr.workers.dev/private/world' -o "$bundle"
+          python3 - "$bundle" <<'PY'
+          import hashlib, json, pathlib, re, time, urllib.request, os, sys
+          def read_bundle():
+              payload = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
+              assert set(payload) == {'access', 'patrons', 'consent'}
+              return payload['access'].encode('ascii'), payload['patrons'].encode('utf-8'), payload['consent']
           def parse(data):
               lines = data.decode('ascii').splitlines()
               assert data.endswith(b'\n') and 3 <= len(lines) <= 103 and lines[0]=='MRVR1'
@@ -38,17 +45,39 @@ jobs:
                   assert re.fullmatch('[0-9a-f]{64} [0-9]{10}', line)
                   digest,end = line.split()
                   assert at < int(end) <= at + 21600
+                  assert digest not in items
                   items[digest]=int(end)
               return at,lines[2],items
-          at,salt,items=parse(pathlib.Path('site/access.txt').read_bytes())
+          def credits(data, at):
+              # A board entry has a delivery deadline, not a VIP expiry.
+              lines = data.decode('utf-8').split('\n')
+              assert 3 <= len(lines) <= 103 and lines[:2] == ['MRVR-PATRONS1', str(at)] and lines[-1] == ''
+              names=[]
+              for line in lines[2:-1]:
+                  assert re.fullmatch(r'[0-9]{10} [^\x00-\x1f\x7f-\x9f<>\u2028\u2029]{1,64}',line)
+                  name=line[11:]
+                  assert name==name.strip() and name not in names and len(name.encode('utf-16le'))<=128
+                  assert int(line[:10]) == at + 21600
+                  assert name!='ミスターVR｜MisterVR' and not re.search(r'https?://|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]',name,re.I)
+                  names.append(name)
+              return names
+          access,patrons,consent=read_bundle()
+          at,salt,items=parse(access)
           assert abs(time.time()-at)<300
+          names=credits(patrons,at)
+          assert hashlib.sha256('\n'.join(names).encode()).hexdigest()==consent
+          pathlib.Path('site/access.txt').write_bytes(access)
+          pathlib.Path('site/patrons.txt').write_bytes(patrons)
           change=True
           try:
               url='https://mr-vr-jp.github.io/mrvr-world-data/access.txt?check='+str(at)
               with urllib.request.urlopen(url,timeout=15) as response:
                   old,old_salt,old_items=parse(response.read(9000))
+              with urllib.request.urlopen(url.replace('/access.txt','/patrons.txt'),timeout=15) as response:
+                  old_names=credits(response.read(30000),old)
               # A fresh empty list distinguishes "no members" from a feed outage.
-              change = (at-old>=7200 or set(old_items)!=set(items) or (bool(items) and old_salt!=salt)
+              change = (at-old>=7200 or names!=old_names or set(old_items)!=set(items)
+                        or (bool(items or names) and old_salt!=salt)
                         or any(old_items.get(k,0)>v or (old_items.get(k,0)-at<7200 and v>old_items.get(k,0)) for k,v in items.items()))
           except Exception:
               pass
@@ -56,7 +85,7 @@ jobs:
               with open(os.environ['GITHUB_OUTPUT'], 'a') as f: print('update=yes', file=f)
           PY
           chmod 755 site
-          chmod 644 site/access.txt
+          chmod 644 site/access.txt site/patrons.txt
       - name: Upload current data
         if: steps.feed.outputs.update == 'yes'
         uses: actions/upload-pages-artifact@v4
