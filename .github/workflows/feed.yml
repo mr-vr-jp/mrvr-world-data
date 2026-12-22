@@ -47,8 +47,9 @@ jobs:
               url='https://mr-vr-jp.github.io/mrvr-world-data/access.txt?check='+str(at)
               with urllib.request.urlopen(url,timeout=15) as response:
                   old,old_salt,old_items=parse(response.read(9000))
-              change = set(old_items)!=set(items) or (bool(items) and (
-                  old_salt!=salt or at-old>=7200 or any(old_items.get(k,0)>v or (old_items.get(k,0)-at<7200 and v>old_items.get(k,0)) for k,v in items.items())))
+              # A fresh empty list distinguishes "no members" from a feed outage.
+              change = (at-old>=7200 or set(old_items)!=set(items) or (bool(items) and old_salt!=salt)
+                        or any(old_items.get(k,0)>v or (old_items.get(k,0)-at<7200 and v>old_items.get(k,0)) for k,v in items.items()))
           except Exception:
               pass
           if change:
