@@ -14,6 +14,7 @@ jobs:
     timeout-minutes: 4
     outputs:
       update: ${{ steps.feed.outputs.update }}
+      trouble: ${{ steps.feed.outputs.trouble }}
     steps:
       - id: feed
         name: Prepare the current data without committing it
@@ -27,14 +28,12 @@ jobs:
           trap 'rm -f "$bundle"' EXIT
           curl --fail --silent --show-error --max-time 30 --retry 2 -X POST \
             -H "Authorization: Bearer $WORLD_READ_KEY" \
-            -H 'X-MrVR-Publication: v3' \
             'https://mrvr-vip-link.vrmr.workers.dev/private/world' -o "$bundle"
           python3 - "$bundle" <<'PY'
           import hashlib, json, pathlib, re, time, urllib.request, os, sys
-          def read_bundle():
-              payload = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
-              assert set(payload) == {'access', 'patrons', 'consent'}
-              return payload['access'].encode('ascii'), payload['patrons'].encode('utf-8'), payload['consent']
+          payload = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
+          assert set(payload) == {'access', 'patrons', 'consent', 'trouble'}
+          trouble = set(payload['trouble'])
           def parse(data):
               lines = data.decode('ascii').splitlines()
               assert data.endswith(b'\n') and 3 <= len(lines) <= 103 and lines[0]=='MRVR1'
@@ -58,14 +57,22 @@ jobs:
                   name=line[11:]
                   assert name==name.strip() and name not in names and len(name.encode('utf-16le'))<=128
                   assert int(line[:10]) == at + 21600
-                  assert name!='ミスターVR｜MisterVR' and not re.search(r'https?://|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]',name,re.I)
+                  assert name!='ミスターVR｜MisterVR' and not re.search(r'[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]',name)
+                  # The member site applies this same rule, isAddress in plaques.mjs.
+                  assert not re.search(r'://|usr_[0-9a-f]{8}-|(?:vrchat\.com|vrch\.at)/',name,re.I|re.A)
                   names.append(name)
               return names
-          access,patrons,consent=read_bundle()
+          access=payload['access'].encode('ascii')
           at,salt,items=parse(access)
           assert abs(time.time()-at)<300
-          names=credits(patrons,at)
-          assert hashlib.sha256('\n'.join(names).encode()).hexdigest()==consent
+          try:
+              patrons=payload['patrons'].encode('utf-8')
+              names=credits(patrons,at)
+              assert hashlib.sha256('\n'.join(names).encode()).hexdigest()==payload['consent']
+          except Exception:
+              # Never publish a doubtful name, and never hold back everyone's access for it.
+              names,patrons=[],('MRVR-PATRONS1\n'+str(at)+'\n').encode()
+              trouble.add('board')
           pathlib.Path('site/access.txt').write_bytes(access)
           pathlib.Path('site/patrons.txt').write_bytes(patrons)
           change=True
@@ -73,6 +80,8 @@ jobs:
               url='https://mr-vr-jp.github.io/mrvr-world-data/access.txt?check='+str(at)
               with urllib.request.urlopen(url,timeout=15) as response:
                   old,old_salt,old_items=parse(response.read(9000))
+              # The member site asks for a new list every two hours.
+              if at-old>=10800: trouble.add('requests')
               with urllib.request.urlopen(url.replace('/access.txt','/patrons.txt'),timeout=15) as response:
                   old_names=credits(response.read(30000),old)
               # A fresh empty list distinguishes "no members" from a feed outage.
@@ -81,14 +90,19 @@ jobs:
                         or any(old_items.get(k,0)>v or (old_items.get(k,0)-at<7200 and v>old_items.get(k,0)) for k,v in items.items()))
           except Exception:
               pass
-          if change:
-              with open(os.environ['GITHUB_OUTPUT'], 'a') as f: print('update=yes', file=f)
+          notes = {'requests': '会員サイトから名簿の更新依頼が届いていません', 'membership': 'YouTube会員の確認が止まっています',
+                   'names': 'VRChatの名前の自動更新が止まっています', 'board': '銘板の名前を公開できていません'}
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              if change: print('update=yes', file=f)
+              # A few times a day is enough. Requested runs come far more often.
+              if trouble and os.environ['GITHUB_EVENT_NAME'] == 'schedule':
+                  print('trouble='+'、'.join(notes.get(code, code) for code in sorted(trouble)), file=f)
           PY
           chmod 755 site
           chmod 644 site/access.txt site/patrons.txt
       - name: Upload current data
         if: steps.feed.outputs.update == 'yes'
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
           retention-days: 1
@@ -105,7 +119,7 @@ jobs:
       actions: read
     steps:
       - name: Deploy to GitHub Pages
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
   cleanup:
     needs: [prepare, deploy]
@@ -124,3 +138,19 @@ jobs:
           gh api "$endpoint/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name=="github-pages") | .id' | while read -r id; do
             gh api --method DELETE "$endpoint/artifacts/$id"
           done
+
+  # GitHub mails the owner about a failed run, so this job fails on purpose.
+  # The current list has already been published above.
+  alert:
+    name: 会員サイトの確認が必要です
+    needs: [prepare, deploy]
+    if: ${{ !cancelled() && needs.prepare.outputs.trouble != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Show what needs attention
+        env:
+          TROUBLE: ${{ needs.prepare.outputs.trouble }}
+        run: |
+          echo "::error::$TROUBLE"
+          exit 1
